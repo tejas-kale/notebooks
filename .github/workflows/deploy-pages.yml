@@ -1,4 +1,4 @@
-name: Deploy Chelsea dashboard to GitHub Pages
+name: Deploy notebooks to GitHub Pages
 
 on:
   push:
@@ -32,13 +32,8 @@ jobs:
       - name: Install Python and dependencies
         run: uv sync --frozen
 
-      - name: Export marimo notebook to static HTML
-        run: |
-          mkdir -p _site
-          uv run marimo export html notebooks/chelsea_points_history.py \
-            --no-include-code \
-            -f \
-            -o _site/index.html
+      - name: Export notebooks and build index page
+        run: uv run python scripts/build_site.py
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
