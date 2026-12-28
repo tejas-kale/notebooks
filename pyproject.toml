@@ -3,9 +3,18 @@ name = "notebooks"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "duckdb>=2.0.1",
     "marimo>=0.26.1",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
     "seaborn>=0.13.2",
+    "xlrd>=2.0.2",
+]
+
+[dependency-groups]
+finetune = [
+    "ipykernel>=7.4.0",
+    "jinja2>=3.1.6",
+    "transformers>=5.27.1",
 ]
