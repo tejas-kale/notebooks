@@ -10,6 +10,8 @@ def _():
     import datetime
     import io
     import json
+    import time
+    import urllib.error
     import urllib.parse
     import urllib.request
     import warnings
@@ -39,6 +41,7 @@ def _():
         pd,
         plt,
         sns,
+        time,
         urllib,
         warnings,
         zipfile,
@@ -51,7 +54,7 @@ def _(Path, datetime):
     DATA_DIR = ROOT_DIR / "data"
     DB_PATH = DATA_DIR / "rainfall.duckdb"
 
-    START_DATE = "2001-01-01"
+    START_DATE = "1980-01-01"
     END_DATE = (datetime.date.today() - datetime.timedelta(days=5)).isoformat()
 
     CITIES = [
@@ -227,7 +230,7 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
+def _(DATA_DIR, datetime, duckdb, io, json, pd, time, urllib, warnings, zipfile):
     def init_db(con: duckdb.DuckDBPyConnection) -> None:
         con.execute(
             """
@@ -272,12 +275,16 @@ def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
         )
 
 
+    OPEN_METEO_MODEL = "era5_seamless"
+
+
     def fetch_open_meteo(
         city: str,
         latitude: float,
         longitude: float,
         start_date: str,
         end_date: str,
+        model: str = OPEN_METEO_MODEL,
     ) -> pd.DataFrame:
         params = urllib.parse.urlencode(
             {
@@ -286,13 +293,23 @@ def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
                 "start_date": start_date,
                 "end_date": end_date,
                 "daily": "precipitation_sum,rain_sum",
+                "models": model,
                 "timezone": "UTC",
             }
         )
         url = f"https://archive-api.open-meteo.com/v1/archive?{params}"
         req = urllib.request.Request(url, headers={"User-Agent": "notebooks-rainfall/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or attempt == 3:
+                    raise
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = int(retry_after) if (retry_after and retry_after.isdigit()) else 20 * (attempt + 1)
+                time.sleep(wait_s)
 
         daily = payload["daily"]
         now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -303,11 +320,16 @@ def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
                 "date": pd.to_datetime(daily["time"]).date,
                 "precipitation_mm": pd.to_numeric(daily["precipitation_sum"], errors="coerce"),
                 "rain_mm": pd.to_numeric(daily["rain_sum"], errors="coerce"),
-                "station_id": None,
+                "station_id": model,
                 "fetched_at": now,
             }
         )
-        return df.dropna(subset=["precipitation_mm"])
+        cleaned = df.dropna(subset=["precipitation_mm"])
+        if len(df) > 0 and (len(cleaned) / len(df)) < 0.95:
+            raise ValueError(
+                f"Open-Meteo model '{model}' returned only {len(cleaned)}/{len(df)} non-null days for {city}"
+            )
+        return cleaned
 
 
     def fetch_noaa_ghcnd(
@@ -466,22 +488,41 @@ def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
                     "SELECT city || '|' || source, COUNT(*) FROM daily_rainfall GROUP BY 1"
                 ).fetchall()
             )
+            stale_om_cities = {
+                row[0]
+                for row in con.execute(
+                    """
+                    SELECT city
+                    FROM daily_rainfall
+                    WHERE source = 'open_meteo'
+                    GROUP BY city
+                    HAVING MIN(date) > CAST(? AS DATE)
+                       OR COUNT(*) FILTER (WHERE station_id IS NULL OR station_id != ?) > 0
+                    """,
+                    [start_date, OPEN_METEO_MODEL],
+                ).fetchall()
+            }
 
             for item in cities:
                 city = item["city"]
 
                 om_key = f"{city}|open_meteo"
-                if force or existing_counts.get(om_key, 0) == 0:
+                if force or existing_counts.get(om_key, 0) == 0 or city in stale_om_cities:
                     om_df = fetch_open_meteo(
                         city,
                         item["latitude"],
                         item["longitude"],
                         start_date,
                         end_date,
+                        model=OPEN_METEO_MODEL,
+                    )
+                    con.execute(
+                        "DELETE FROM daily_rainfall WHERE city = ? AND source = 'open_meteo'",
+                        [city],
                     )
                     con.register("om_df", om_df)
                     con.execute("INSERT OR REPLACE INTO daily_rainfall SELECT * FROM om_df")
-                    logs.append(f"{city} (open_meteo): saved {len(om_df):,} rows")
+                    logs.append(f"{city} (open_meteo / {OPEN_METEO_MODEL}): saved {len(om_df):,} rows")
 
                 noaa_key = f"{city}|noaa_ghcnd"
                 if force or existing_counts.get(noaa_key, 0) == 0:
@@ -507,7 +548,7 @@ def _(DATA_DIR, datetime, duckdb, io, json, pd, urllib, warnings, zipfile):
                 logs.append(f"annual_population (UN WUP 2018 + Census of India): saved {len(pop_df):,} rows")
         return logs
 
-    return (sync_rainfall_db,)
+    return OPEN_METEO_MODEL, sync_rainfall_db
 
 
 @app.cell(hide_code=True)
@@ -517,9 +558,9 @@ def _(DB_PATH, END_DATE, START_DATE, mo):
         [
             mo.md(
                 f"""
-                # Daily rainfall over 25 years
+                # Daily rainfall since 1980
 
-                Daily precipitation totals (mm) for Thane, Pune, Kolhapur, Berlin, and London from {START_DATE} to {END_DATE}, combining Open-Meteo (ERA5-Land reanalysis) and NOAA GHCN-Daily (weather station rain gauges) in `{DB_PATH.name}`.
+                Daily precipitation totals (mm) for Thane, Pune, Kolhapur, Berlin, and London from {START_DATE} to {END_DATE}, combining Open-Meteo (ERA5-Seamless reanalysis) and NOAA GHCN-Daily (weather station rain gauges) in `{DB_PATH.name}`.
                 """
             ),
             refresh_button,
@@ -533,6 +574,7 @@ def _(
     CITIES,
     DB_PATH,
     END_DATE,
+    OPEN_METEO_MODEL,
     START_DATE,
     duckdb,
     mo,
@@ -548,7 +590,21 @@ def _(
             else:
                 _rain_count = _con.execute("SELECT COUNT(*) FROM daily_rainfall").fetchall()[0][0]
                 _pop_count = _con.execute("SELECT COUNT(*) FROM annual_population").fetchall()[0][0]
-                needs_initial_sync = (_rain_count == 0) or (_pop_count == 0)
+                _stale_om_count = _con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT city
+                        FROM daily_rainfall
+                        WHERE source = 'open_meteo'
+                        GROUP BY city
+                        HAVING MIN(date) > CAST(? AS DATE)
+                           OR COUNT(*) FILTER (WHERE station_id IS NULL OR station_id != ?) > 0
+                    )
+                    """,
+                    [START_DATE, OPEN_METEO_MODEL],
+                ).fetchall()[0][0]
+                needs_initial_sync = (_rain_count == 0) or (_pop_count == 0) or (_stale_om_count > 0)
 
     sync_logs = []
     if refresh_button.value or needs_initial_sync:
@@ -585,20 +641,21 @@ def _(
             SELECT
                 r.city,
                 r.source,
-                COALESCE(r.station_id, 'ERA5-Land grid') AS station,
+                COALESCE(r.station_id, 'ERA5-Seamless grid') AS station,
                 MIN(r.date) AS first_date,
                 MAX(r.date) AS last_date,
                 COUNT(*) AS observed_days,
                 ROUND(
-                    100.0 * COUNT(*) / (DATEDIFF('day', DATE '2001-01-01', MAX(r.date)) + 1),
+                    100.0 * COUNT(*) / (DATEDIFF('day', CAST(? AS DATE), MAX(r.date)) + 1),
                     1
                 ) AS coverage_pct,
                 ROUND(AVG(CASE WHEN r.precipitation_mm >= 1.0 THEN 100.0 ELSE 0.0 END), 1) AS wet_days_pct,
                 ROUND(MAX(r.precipitation_mm), 1) AS max_day_mm
             FROM daily_rainfall r
-            GROUP BY r.city, r.source, COALESCE(r.station_id, 'ERA5-Land grid')
+            GROUP BY r.city, r.source, COALESCE(r.station_id, 'ERA5-Seamless grid')
             ORDER BY r.city, r.source
-            """
+            """,
+            [START_DATE],
         ).df()
 
     status_note = (
@@ -620,18 +677,18 @@ def _(CITIES, mo):
     )
     source_select = mo.ui.dropdown(
         options={
-            "Open-Meteo (ERA5-Land)": "open_meteo",
+            "Open-Meteo (ERA5-Seamless)": "open_meteo",
             "NOAA GHCN-Daily (stations)": "noaa_ghcnd",
             "Both (compare)": "both",
         },
-        value="Open-Meteo (ERA5-Land)",
+        value="Open-Meteo (ERA5-Seamless)",
         label="Source",
     )
     year_range = mo.ui.range_slider(
-        start=2001,
+        start=1980,
         stop=2025,
         step=1,
-        value=[2001, 2025],
+        value=[1980, 2025],
         label="Calendar years",
     )
     theme_select = mo.ui.dropdown(
@@ -752,6 +809,92 @@ def _(
 
     mo.vstack([mo.md("## Annual rainfall totals"), fig_annual])
     return annual, filtered, selected_cities, src, theme, y_end, y_start
+
+
+@app.cell(hide_code=True)
+def _(
+    add_economist_header,
+    annual,
+    chart_theme,
+    mo,
+    mticker,
+    np,
+    pd,
+    plt,
+    selected_cities,
+    sns,
+    src,
+    theme,
+    y_end,
+    y_start,
+):
+    _var_src = "open_meteo" if src == "both" else src
+    _sub_var = annual[annual["source"] == _var_src].sort_values(["city", "year"])
+
+    _var_rows: list[dict] = []
+    for _city in selected_cities:
+        _cdf = _sub_var[_sub_var["city"] == _city].sort_values("year")
+        if _cdf.empty:
+            continue
+        _roll_sd = _cdf["total_mm"].rolling(window=10, min_periods=5, center=True).std(ddof=1)
+        _roll_mean = _cdf["total_mm"].rolling(window=10, min_periods=5, center=True).mean()
+        _roll_cv = 100.0 * _roll_sd / _roll_mean.replace(0, np.nan)
+        for _yr, _sd_val, _cv_val in zip(_cdf["year"], _roll_sd, _roll_cv):
+            _var_rows.append(
+                {
+                    "city": _city,
+                    "year": int(_yr),
+                    "rolling_sd_mm": _sd_val,
+                    "rolling_cv_pct": _cv_val,
+                }
+            )
+    _var_df = pd.DataFrame(_var_rows)
+
+    with chart_theme(theme) as _palette:
+        _fig_var, (_ax_sd, _ax_cv) = plt.subplots(1, 2, figsize=(11.5, 4.6), sharex=True)
+        if not _var_df.empty:
+            sns.lineplot(
+                data=_var_df,
+                x="year",
+                y="rolling_sd_mm",
+                hue="city",
+                hue_order=selected_cities,
+                palette=_palette,
+                ax=_ax_sd,
+                linewidth=2.2,
+            )
+            sns.lineplot(
+                data=_var_df,
+                x="year",
+                y="rolling_cv_pct",
+                hue="city",
+                hue_order=selected_cities,
+                palette=_palette,
+                ax=_ax_cv,
+                linewidth=2.2,
+                legend=False,
+            )
+        for _ax, _title, _ylabel in [
+            (_ax_sd, "Rolling 10-year standard deviation", "SD of annual total (mm)"),
+            (_ax_cv, "Rolling 10-year coefficient of variation", "SD / mean (%)"),
+        ]:
+            if y_start <= 2000 <= y_end:
+                _ax.axvline(2000, color="#555555", linestyle=":", linewidth=1.1, alpha=0.8)
+            _ax.set_title(_title, loc="left", fontsize=10.5, fontweight="bold")
+            _ax.set_xlabel("Year")
+            _ax.set_ylabel(_ylabel)
+            _ax.yaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
+            sns.despine(ax=_ax, top=True, right=True, left=(theme == "Economist"))
+        _ax_sd.legend(title=None, frameon=False, ncol=min(len(selected_cities), 3), loc="upper left", fontsize=8.5)
+        _top = add_economist_header(
+            _fig_var,
+            "Year-to-year rainfall variability (10-year centred rolling window)",
+            f"Source: {_var_src}, {y_start} to {y_end} | dotted line marks 2000",
+            theme,
+        )
+        _fig_var.tight_layout(rect=(0, 0, 1, _top))
+
+    mo.vstack([mo.md("## Year-to-year rainfall variability"), _fig_var])
 
 
 @app.cell(hide_code=True)
@@ -1122,7 +1265,7 @@ def _(mo):
                 """
                 ## Rainfall extremes and dry spells
 
-                Tests whether rainfall has become more concentrated into extreme wet days and longer dry spells even when annual totals stay similar. Compares 2001 to 2012 against 2015 to 2025 using complete years (>= 300 observed days).
+                Tests whether rainfall has become more concentrated into extreme wet days and longer dry spells even when annual totals stay similar. Compares 1980 to 1999 against 2006 to 2025 using complete years (>= 300 observed days).
                 """
             ),
             dry_spell_window,
@@ -1151,7 +1294,7 @@ def _(
     ext_raw = rainfall_df[
         (rainfall_df["source"] == ext_src)
         & rainfall_df["city"].isin(selected_cities)
-        & (rainfall_df["year"] >= 2001)
+        & (rainfall_df["year"] >= 1980)
         & (rainfall_df["year"] <= 2025)
     ].copy()
 
@@ -1184,10 +1327,10 @@ def _(
                 exceed += 1
         return (exceed + 1.0) / (n_perm + 1.0)
 
-    # City-specific 99th-percentile daily rainfall threshold from 2001 to 2015 baseline
+    # City-specific 99th-percentile daily rainfall threshold from 1980 to 2009 baseline
     p99_thresholds: dict[str, float] = {}
     for _c in selected_cities:
-        _base = ext_raw[(ext_raw["city"] == _c) & (ext_raw["year"] <= 2015)]["precipitation_mm"]
+        _base = ext_raw[(ext_raw["city"] == _c) & (ext_raw["year"] <= 2009)]["precipitation_mm"]
         p99_thresholds[_c] = float(np.nanpercentile(_base, 99)) if not _base.empty else float("nan")
 
     ext_rows: list[dict] = []
@@ -1240,7 +1383,7 @@ def _(
         (
             "extreme_days",
             "Extreme wet days",
-            "Days exceeding each city's 2001 to 2015 99th-percentile daily rainfall",
+            "Days exceeding each city's 1980 to 2009 99th-percentile daily rainfall",
             "days / year",
         ),
         (
@@ -1283,7 +1426,7 @@ def _(
                     label=_city,
                     zorder=3,
                 )
-            _ax.axvline(2014.5, color="#555555", linestyle=":", linewidth=1.1, alpha=0.8)
+            _ax.axvline(2000, color="#555555", linestyle=":", linewidth=1.1, alpha=0.8)
             _ax.set_title(_title, loc="left", fontsize=10.5, fontweight="bold", pad=18)
             _ax.text(
                 0.0,
@@ -1311,12 +1454,12 @@ def _(
         _top = add_economist_header(
             fig_ext,
             "Rainfall extremes and dry spells (5-year centred rolling average)",
-            f"Source: {ext_src} | {_win_note} | dotted line marks 2015",
+            f"Source: {ext_src} | {_win_note} | dotted line marks 2000",
             theme,
         )
         fig_ext.tight_layout(rect=(0, 0, 1, _top), h_pad=2.2)
 
-    # Decade comparison table: 2001-2012 vs 2015-2025
+    # Period comparison table: 1980-1999 vs 2006-2025
     table_specs = [
         ("total_mm", "Annual total (mm)"),
         ("top10_share_pct", "Top-10-day share (%)"),
@@ -1327,8 +1470,8 @@ def _(
     comp_rows: list[dict] = []
     for _city in selected_cities:
         _cdf = extremes_df[extremes_df["city"] == _city]
-        _early = _cdf[(_cdf["year"] >= 2001) & (_cdf["year"] <= 2012)]
-        _recent = _cdf[(_cdf["year"] >= 2015) & (_cdf["year"] <= 2025)]
+        _early = _cdf[(_cdf["year"] >= 1980) & (_cdf["year"] <= 1999)]
+        _recent = _cdf[(_cdf["year"] >= 2006) & (_cdf["year"] <= 2025)]
         for _col, _label in table_specs:
             _a = _early[_col].dropna().to_numpy(dtype=float)
             _b = _recent[_col].dropna().to_numpy(dtype=float)
@@ -1343,11 +1486,59 @@ def _(
                 {
                     "city": _city,
                     "metric": _label,
-                    "2001_2012_mean": round(_m_early, 1),
-                    "2015_2025_mean": round(_m_recent, 1),
+                    "1980_1999": round(_m_early, 1),
+                    "2006_2025": round(_m_recent, 1),
                     "change": round(_diff, 1),
                     "change_pct": round(_pct, 1),
                     "p_value": round(_pval, 3) if not np.isnan(_pval) else None,
+                }
+            )
+
+        # Variability rows: Brown-Forsythe permutation test on absolute deviations from period median
+        _tot_a = _early["total_mm"].dropna().to_numpy(dtype=float)
+        _tot_b = _recent["total_mm"].dropna().to_numpy(dtype=float)
+        if len(_tot_a) >= 3 and len(_tot_b) >= 3:
+            _sd_a = float(np.std(_tot_a, ddof=1))
+            _sd_b = float(np.std(_tot_b, ddof=1))
+            _sd_diff = _sd_b - _sd_a
+            _sd_pct = (100.0 * _sd_diff / _sd_a) if _sd_a != 0 else float("nan")
+            _med_a = float(np.median(_tot_a))
+            _med_b = float(np.median(_tot_b))
+            _dev_a = np.abs(_tot_a - _med_a)
+            _dev_b = np.abs(_tot_b - _med_b)
+            _p_sd = _perm_pvalue(_dev_a, _dev_b)
+            comp_rows.append(
+                {
+                    "city": _city,
+                    "metric": "Annual total SD (mm)",
+                    "1980_1999": round(_sd_a, 1),
+                    "2006_2025": round(_sd_b, 1),
+                    "change": round(_sd_diff, 1),
+                    "change_pct": round(_sd_pct, 1),
+                    "p_value": round(_p_sd, 3) if not np.isnan(_p_sd) else None,
+                }
+            )
+
+            _mean_a = float(np.mean(_tot_a))
+            _mean_b = float(np.mean(_tot_b))
+            _cv_a = (100.0 * _sd_a / _mean_a) if _mean_a != 0 else float("nan")
+            _cv_b = (100.0 * _sd_b / _mean_b) if _mean_b != 0 else float("nan")
+            _cv_diff = _cv_b - _cv_a
+            _cv_pct = (100.0 * _cv_diff / _cv_a) if _cv_a != 0 else float("nan")
+            _p_cv = (
+                _perm_pvalue(_dev_a / _med_a, _dev_b / _med_b)
+                if (_med_a != 0 and _med_b != 0)
+                else float("nan")
+            )
+            comp_rows.append(
+                {
+                    "city": _city,
+                    "metric": "Annual total CV (%)",
+                    "1980_1999": round(_cv_a, 1),
+                    "2006_2025": round(_cv_b, 1),
+                    "change": round(_cv_diff, 1),
+                    "change_pct": round(_cv_pct, 1),
+                    "p_value": round(_p_cv, 3) if not np.isnan(_p_cv) else None,
                 }
             )
     comparison_df = pd.DataFrame(comp_rows)
@@ -1355,7 +1546,7 @@ def _(
     mo.vstack(
         [
             fig_ext,
-            mo.md("### Decade comparison: 2001 to 2012 vs 2015 to 2025 (permutation test p-value)"),
+            mo.md("### Period comparison: 1980 to 1999 vs 2006 to 2025 (permutation test p-value)"),
             mo.ui.table(comparison_df, selection=None),
         ]
     )
